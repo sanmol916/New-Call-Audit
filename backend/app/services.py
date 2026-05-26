@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any
+from typing import Any, BinaryIO
 
 from .config import settings
 
@@ -33,8 +33,12 @@ def _openai_client():
 
 
 # ---------- Transcription ----------
-def transcribe_audio(audio_path: str) -> dict[str, Any]:
-    """Return {'text': str, 'language': str, 'duration': float|None}."""
+def transcribe_audio(audio_file: BinaryIO, filename: str = "audio.wav") -> dict[str, Any]:
+    """Return {'text': str, 'language': str, 'duration': float|None}.
+
+    Accepts a file-like object so it works for both local files and remote
+    objects streamed from S3-compatible storage.
+    """
     if settings.mock_mode:
         return {
             "text": (
@@ -50,13 +54,12 @@ def transcribe_audio(audio_path: str) -> dict[str, Any]:
         }
 
     client = _openai_client()
-    with open(audio_path, "rb") as f:
-        # verbose_json gives us language + duration
-        resp = client.audio.transcriptions.create(
-            model=settings.openai_transcribe_model,
-            file=f,
-            response_format="verbose_json",
-        )
+    # OpenAI SDK accepts (filename, fileobj) tuples
+    resp = client.audio.transcriptions.create(
+        model=settings.openai_transcribe_model,
+        file=(filename, audio_file),
+        response_format="verbose_json",
+    )
     return {
         "text": getattr(resp, "text", "") or "",
         "language": getattr(resp, "language", None),

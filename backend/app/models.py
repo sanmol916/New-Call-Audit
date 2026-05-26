@@ -43,7 +43,7 @@ class Call(Base):
     caller_id: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id"))
     customer_phone: Mapped[Optional[str]] = mapped_column(String(20))
 
-    audio_path: Mapped[str] = mapped_column(String(400))
+    audio_key: Mapped[str] = mapped_column(String(400))  # storage key (path or S3 key)
     duration_seconds: Mapped[Optional[float]] = mapped_column(Float)
     recorded_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
 

@@ -32,12 +32,17 @@ export interface CallDetail extends CallSummary {
 export interface Health {
   status: string;
   mock_mode: boolean;
+  auth_enabled: boolean;
+  storage_backend: string;
 }
+
+export class AuthError extends Error {}
 
 async function jsonFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, {
     ...init,
     cache: "no-store",
+    credentials: "include", // send/receive cross-origin cookies
     headers: {
       ...(init?.headers || {}),
       ...(init?.body && !(init.body instanceof FormData)
@@ -45,12 +50,22 @@ async function jsonFetch<T>(path: string, init?: RequestInit): Promise<T> {
         : {}),
     },
   });
+  if (res.status === 401) throw new AuthError("Not authenticated");
   if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
+  if (res.status === 204) return undefined as T;
   return res.json();
 }
 
 export const api = {
   health: () => jsonFetch<Health>("/api/health"),
+  me: () => jsonFetch<{ authed: boolean }>("/api/me"),
+  login: (password: string) =>
+    jsonFetch<{ ok: boolean }>("/api/login", {
+      method: "POST",
+      body: JSON.stringify({ password }),
+    }),
+  logout: () => jsonFetch<{ ok: boolean }>("/api/logout", { method: "POST" }),
+
   listCalls: () => jsonFetch<CallSummary[]>("/api/calls"),
   getCall: (id: number) => jsonFetch<CallDetail>(`/api/calls/${id}`),
   uploadCall: (form: FormData) =>

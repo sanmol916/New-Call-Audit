@@ -1,0 +1,38 @@
+# One-click Render deploy config.
+# Push this repo to GitHub, then on Render: New + > Blueprint > pick this repo.
+services:
+  - type: web
+    name: call-audit-api
+    runtime: docker
+    plan: free
+    region: singapore        # closest to India
+    rootDir: backend
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    envVars:
+      # ----- you fill these in the Render dashboard after first deploy -----
+      - key: OWNER_PASSWORD
+        sync: false
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: FRONTEND_ORIGIN
+        sync: false           # paste your Vercel URL: https://<project>.vercel.app
+      - key: DATABASE_URL
+        sync: false           # paste Supabase Postgres URL
+      - key: STORAGE_BACKEND
+        value: s3
+      - key: S3_BUCKET
+        sync: false
+      - key: S3_ENDPOINT_URL
+        sync: false           # e.g. https://<acct>.r2.cloudflarestorage.com
+      - key: S3_ACCESS_KEY_ID
+        sync: false
+      - key: S3_SECRET_ACCESS_KEY
+        sync: false
+      - key: S3_REGION
+        value: auto
+      # OpenAI (optional — leave blank for mock mode while testing)
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: BUSINESS_CONTEXT
+        sync: false

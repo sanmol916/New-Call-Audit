@@ -1,11 +1,9 @@
 import logging
-import os
 import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-import aiofiles
 from fastapi import (
     BackgroundTasks,
     Depends,
@@ -13,24 +11,26 @@ from fastapi import (
     File,
     Form,
     HTTPException,
+    Response,
     UploadFile,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from . import models, schemas, services
+from . import auth, models, schemas, services
 from .config import settings
 from .database import Base, SessionLocal, engine, get_db
+from .storage import storage
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger(__name__)
 
 # Auto-create tables (for MVP; switch to Alembic later)
 Base.metadata.create_all(bind=engine)
-Path(settings.storage_dir).mkdir(parents=True, exist_ok=True)
 
-app = FastAPI(title="New Call Audit", version="0.1.0")
+app = FastAPI(title="New Call Audit", version="0.2.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[settings.frontend_origin, "http://localhost:3000"],
@@ -42,9 +42,39 @@ app.add_middleware(
 ALLOWED_EXTS = {".mp3", ".wav", ".m4a", ".opus", ".ogg", ".aac", ".webm", ".mp4"}
 
 
+# ---------------- Health ----------------
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "mock_mode": settings.mock_mode}
+    return {
+        "status": "ok",
+        "mock_mode": settings.mock_mode,
+        "auth_enabled": settings.auth_enabled,
+        "storage_backend": settings.storage_backend,
+    }
+
+
+# ---------------- Auth ----------------
+class LoginIn(BaseModel):
+    password: str
+
+
+@app.post("/api/login")
+def login(body: LoginIn, response: Response):
+    if not auth.check_password(body.password):
+        raise HTTPException(401, "Invalid password")
+    auth.issue_session(response)
+    return {"ok": True}
+
+
+@app.post("/api/logout")
+def logout(response: Response):
+    auth.clear_session(response)
+    return {"ok": True}
+
+
+@app.get("/api/me")
+def me(_: dict = Depends(auth.require_auth)):
+    return {"authed": True}
 
 
 # ---------------- Calls ----------------
@@ -56,19 +86,21 @@ async def upload_call(
     lead_id: Optional[int] = Form(None),
     customer_phone: Optional[str] = Form(None),
     db: Session = Depends(get_db),
+    _: dict = Depends(auth.require_auth),
 ):
     ext = Path(audio.filename or "").suffix.lower()
     if ext not in ALLOWED_EXTS:
         raise HTTPException(400, f"Unsupported audio format: {ext}")
 
     file_id = uuid.uuid4().hex
-    out_path = Path(settings.storage_dir) / f"{file_id}{ext}"
-    async with aiofiles.open(out_path, "wb") as f:
-        while chunk := await audio.read(1 << 20):
-            await f.write(chunk)
+    key = f"{file_id}{ext}"
+
+    # Stream upload into storage. UploadFile.file is a SpooledTemporaryFile.
+    audio.file.seek(0)
+    storage.save(key, audio.file)
 
     call = models.Call(
-        audio_path=str(out_path),
+        audio_key=key,
         caller_id=caller_id,
         lead_id=lead_id,
         customer_phone=customer_phone,
@@ -94,7 +126,8 @@ def _process_call(call_id: int):
             call.processing_status = "transcribing"
             db.commit()
 
-            tr = services.transcribe_audio(call.audio_path)
+            with storage.open(call.audio_key) as f:
+                tr = services.transcribe_audio(f, filename=call.audio_key)
             call.transcript = tr.get("text") or ""
             call.language_detected = tr.get("language")
             if tr.get("duration") is not None:
@@ -131,6 +164,7 @@ def list_calls(
     verdict: Optional[str] = None,
     caller_id: Optional[int] = None,
     db: Session = Depends(get_db),
+    _: dict = Depends(auth.require_auth),
 ):
     q = db.query(models.Call).order_by(models.Call.created_at.desc())
     if verdict:
@@ -141,7 +175,11 @@ def list_calls(
 
 
 @app.get("/api/calls/{call_id}", response_model=schemas.CallDetail)
-def get_call(call_id: int, db: Session = Depends(get_db)):
+def get_call(
+    call_id: int,
+    db: Session = Depends(get_db),
+    _: dict = Depends(auth.require_auth),
+):
     call = db.get(models.Call, call_id)
     if not call:
         raise HTTPException(404, "Call not found")
@@ -150,7 +188,10 @@ def get_call(call_id: int, db: Session = Depends(get_db)):
 
 @app.patch("/api/calls/{call_id}/verdict", response_model=schemas.CallDetail)
 def override_verdict(
-    call_id: int, body: schemas.VerdictOverride, db: Session = Depends(get_db)
+    call_id: int,
+    body: schemas.VerdictOverride,
+    db: Session = Depends(get_db),
+    _: dict = Depends(auth.require_auth),
 ):
     call = db.get(models.Call, call_id)
     if not call:
@@ -166,21 +207,33 @@ def override_verdict(
 
 
 @app.get("/api/calls/{call_id}/audio")
-def stream_audio(call_id: int, db: Session = Depends(get_db)):
+def stream_audio(
+    call_id: int,
+    db: Session = Depends(get_db),
+    _: dict = Depends(auth.require_auth),
+):
     call = db.get(models.Call, call_id)
-    if not call or not os.path.exists(call.audio_path):
+    if not call or not storage.exists(call.audio_key):
         raise HTTPException(404, "Audio not found")
-    return FileResponse(call.audio_path)
+    f = storage.open(call.audio_key)
+    return StreamingResponse(f, media_type="audio/mpeg")
 
 
 # ---------------- Leads ----------------
 @app.get("/api/leads", response_model=list[schemas.LeadOut])
-def list_leads(db: Session = Depends(get_db)):
+def list_leads(
+    db: Session = Depends(get_db),
+    _: dict = Depends(auth.require_auth),
+):
     return db.query(models.Lead).order_by(models.Lead.created_at.desc()).all()
 
 
 @app.post("/api/leads", response_model=schemas.LeadOut)
-def create_lead(body: schemas.LeadIn, db: Session = Depends(get_db)):
+def create_lead(
+    body: schemas.LeadIn,
+    db: Session = Depends(get_db),
+    _: dict = Depends(auth.require_auth),
+):
     lead = models.Lead(**body.model_dump())
     db.add(lead)
     db.commit()
@@ -190,12 +243,19 @@ def create_lead(body: schemas.LeadIn, db: Session = Depends(get_db)):
 
 # ---------------- Callers ----------------
 @app.get("/api/callers", response_model=list[schemas.UserOut])
-def list_callers(db: Session = Depends(get_db)):
+def list_callers(
+    db: Session = Depends(get_db),
+    _: dict = Depends(auth.require_auth),
+):
     return db.query(models.User).order_by(models.User.name).all()
 
 
 @app.post("/api/callers", response_model=schemas.UserOut)
-def create_caller(body: schemas.UserIn, db: Session = Depends(get_db)):
+def create_caller(
+    body: schemas.UserIn,
+    db: Session = Depends(get_db),
+    _: dict = Depends(auth.require_auth),
+):
     user = models.User(**body.model_dump())
     db.add(user)
     db.commit()
